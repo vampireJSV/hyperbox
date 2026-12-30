@@ -138,12 +138,13 @@ struct FolderState {
 }
 
 impl State {
-    fn read(cursor: &SyncCursor) -> Result<Self> {
+    fn read(cursor: &SyncCursor, shared: bool) -> Result<Self> {
         let state: State = serde_json::from_str(&cursor.0).map_err(|_| expired())?;
-        let links_ok = state
-            .folders
-            .iter()
-            .all(|f| f.link.as_deref().is_none_or(|l| f.page(l).is_some()));
+        let links_ok = state.folders.iter().all(|f| {
+            f.link
+                .as_deref()
+                .is_none_or(|l| f.page(l, shared).is_some())
+        });
         if state.tag != CURSOR_TAG || !links_ok {
             return Err(expired());
         }
@@ -165,8 +166,8 @@ impl State {
 
 impl FolderState {
     /// `link` when it is a delta page of this folder.
-    fn page(&self, link: &str) -> Option<Url> {
-        api::mail_delta_link(link)
+    fn page(&self, link: &str, shared: bool) -> Option<Url> {
+        api::mail_delta_link(link, shared)
             .filter(|(_, folder)| *folder == self.id)
             .map(|(url, _)| url)
     }
@@ -189,7 +190,7 @@ impl GraphMail {
         limit: usize,
     ) -> Result<Changes> {
         let mut state = match since {
-            Some(cursor) => State::read(cursor)?,
+            Some(cursor) => State::read(cursor, self.api.mailbox.is_some())?,
             None => State {
                 days: self.window,
                 ..State::default()
@@ -214,7 +215,9 @@ impl GraphMail {
             .max(1);
         let folder = &state.folders[i];
         let url = match &folder.link {
-            Some(link) => folder.page(link).ok_or_else(expired)?,
+            Some(link) => folder
+                .page(link, self.api.mailbox.is_some())
+                .ok_or_else(expired)?,
             None => self.first_link(&folder.id, !state.no_headers),
         };
         let (url, body) = self.page(&mut state, i, url, &mut page_size).await;
@@ -235,7 +238,7 @@ impl GraphMail {
             }
             body => body?,
         };
-        let link = link(folder, &body)?;
+        let link = link(folder, &body, self.api.mailbox.is_some())?;
         if matches!(&link, Link::Next(next) if *next == url) {
             return Err(error::link_loop());
         }
@@ -407,8 +410,7 @@ impl GraphMail {
                     return Err(expired());
                 }
                 let url = match &state.next {
-                    Some(link) => api::graph_link(link)
-                        .filter(|url| url.path().eq_ignore_ascii_case("/v1.0/me/messages"))
+                    Some(link) => api::all_messages_link(link, self.api.mailbox.is_some())
                         .ok_or_else(expired)?,
                     None => first(state.before),
                 };
@@ -474,7 +476,8 @@ impl GraphMail {
                 let Some(link) = state.next.as_deref() else {
                     return Err(expired());
                 };
-                let (url, link_folder) = api::mail_messages_link(link).ok_or_else(expired)?;
+                let (url, link_folder) = api::mail_messages_link(link, self.api.mailbox.is_some())
+                    .ok_or_else(expired)?;
                 if link_folder != state.target {
                     return Err(expired());
                 }
@@ -731,9 +734,9 @@ enum Link {
 }
 
 /// The page's next link or its delta link: exactly one, on the delta of the folder read.
-fn link(folder: &FolderState, body: &Value) -> Result<Link> {
+fn link(folder: &FolderState, body: &Value, shared: bool) -> Result<Link> {
     let get = |key: &str| body.get(key).and_then(Value::as_str);
-    let checked = |link: &str| folder.page(link).ok_or_else(error::foreign_link);
+    let checked = |link: &str| folder.page(link, shared).ok_or_else(error::foreign_link);
     match (get("@odata.nextLink"), get("@odata.deltaLink")) {
         (Some(next), None) => Ok(Link::Next(checked(next)?)),
         (None, Some(delta)) => Ok(Link::Delta(checked(delta)?)),
@@ -747,7 +750,9 @@ fn folder_next_link(target: &str, current: &Url, body: &Value) -> Result<Option<
         return Ok(None);
     };
     let link = raw.as_str().ok_or_else(error::unreadable)?;
-    let (next_url, link_folder) = api::mail_messages_link(link).ok_or_else(error::foreign_link)?;
+    let shared = current.path().starts_with("/v1.0/users");
+    let (next_url, link_folder) =
+        api::mail_messages_link(link, shared).ok_or_else(error::foreign_link)?;
     if link_folder != target {
         return Err(error::foreign_link());
     }
@@ -802,7 +807,7 @@ mod tests {
             days: None,
             given: Given(vec![("m".into(), "f".into())]),
         };
-        assert_eq!(State::read(&state.cursor()).unwrap(), state);
+        assert_eq!(State::read(&state.cursor(), false).unwrap(), state);
         let mut moved = state.clone();
         moved.folders[0].link =
             Some("https://example.com/v1.0/me/mailFolders/f/messages/delta".into());
@@ -821,7 +826,10 @@ mod tests {
             SyncCursor("{}".into()),
         ] {
             assert!(
-                matches!(State::read(&bad), Err(contract::Error::CursorExpired(_))),
+                matches!(
+                    State::read(&bad, false),
+                    Err(contract::Error::CursorExpired(_))
+                ),
                 "{bad:?}"
             );
         }
@@ -839,7 +847,7 @@ mod tests {
         )
         .unwrap();
         old.as_object_mut().unwrap().remove("given").unwrap();
-        let state = State::read(&SyncCursor(old.to_string())).unwrap();
+        let state = State::read(&SyncCursor(old.to_string()), false).unwrap();
         assert_eq!(state.given, Given::default());
     }
 
@@ -908,7 +916,7 @@ mod tests {
             let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
-            let _ = link(&folder, &body);
+            let _ = link(&folder, &body, false);
             if let Ok(said) = said(&body) {
                 for (_, what) in said {
                     if let Said::Live(message) = what {

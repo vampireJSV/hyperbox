@@ -127,6 +127,12 @@ pub mod qobject {
             json: QString,
         );
 
+        /// `addSharedMailbox` progress. `state`: browser (`text`: the page) | done (`text`: the
+        /// mailbox) | failed (`text`: why) | cancelled.
+        #[qsignal]
+        #[cxx_name = "sharedMailbox"]
+        fn shared_mailbox(self: Pin<&mut MailService>, state: QString, text: QString);
+
         /// Fastmail sign-in progress, for `addFastmailAccount` and `confirmFastmailAccount`
         /// (`account` -1) and `reconnectAccount` (the Account's id). `state`: the states of
         /// `microsoftSignIn`, and `checking` before `signedIn`: Fastmail signed the person in,
@@ -153,6 +159,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "addMicrosoftAccount"]
         fn add_microsoft_account(self: &MailService, hint: &QString);
+        /// Adds the shared mailbox `address` with the sign-in of the Microsoft Account `owner`;
+        /// progress comes as `sharedMailbox`.
+        #[qinvokable]
+        #[cxx_name = "addSharedMailbox"]
+        fn add_shared_mailbox(self: &MailService, owner: f64, address: &QString);
         /// "Add account" after `signedIn`: saves the Account (`microsoftSignIn` `done`).
         #[qinvokable]
         #[cxx_name = "confirmMicrosoftAccount"]

@@ -154,6 +154,11 @@ SettingsPage {
     // Gmail's list is read.
     property bool importing: false
     signal signInAgain()
+    // "Add" on the Shared mailbox row, and how it goes.
+    signal addShared(string address)
+    property bool sharedWaiting: false
+    property string sharedError
+    readonly property alias sharedField: sharedField
     signal removeClicked()
     signal openNotifications()
     // The card's actions: a page of the provider; Cancel while the browser waits; a new app
@@ -435,6 +440,33 @@ SettingsPage {
                 }
             }
 
+            // A shared mailbox of the organization, opened with this account's sign-in.
+            SettingRow {
+                visible: root.account.canAddShared === true && root.fix === ""
+                title: qsTr("Shared mailbox")
+                status: root.sharedError !== "" ? "danger" : ""
+                description: root.sharedError !== "" ? root.sharedError
+                    : root.sharedWaiting ? qsTr("Sign in with this account in your browser.")
+                    : qsTr("Add a mailbox you have access to. It shows as its own account.")
+                TextField {
+                    id: sharedField
+                    Layout.preferredWidth: Theme.px(240)
+                    label: qsTr("Shared mailbox address")
+                    hideLabel: true
+                    placeholderText: "info@example.com"
+                    readOnly: root.sharedWaiting
+                    Connections {
+                        target: sharedField.input
+                        function onAccepted() { if (!root.sharedWaiting && sharedField.text.trim() !== "") root.addShared(sharedField.text.trim()) }
+                    }
+                }
+                Button {
+                    text: root.sharedWaiting ? qsTr("Cancel") : qsTr("Add")
+                    enabled: root.sharedWaiting || sharedField.text.trim() !== ""
+                    onClicked: root.sharedWaiting ? root.cancelSignIn() : root.addShared(sharedField.text.trim())
+                }
+            }
+
             // Microsoft and Fastmail. One sign-in opens mail, sending and the calendar, so all of
             // them pause; the account can have no calendar.
             SettingRow {
@@ -446,7 +478,9 @@ SettingsPage {
                     ? (!root.signInExpired ? qsTr("Signed in with Fastmail.")
                         : root.account.calendar ? qsTr("Fastmail ended the sign-in. Mail, sending and calendar are paused until you sign in again.")
                         : qsTr("Fastmail ended the sign-in. Mail and sending are paused until you sign in again."))
-                    : !root.signInExpired ? qsTr("Signed in with Microsoft.")
+                    : !root.signInExpired ? (root.account.sharedOwner
+                        ? qsTr("Shared mailbox, signed in as %1.").arg(root.account.sharedOwner)
+                        : qsTr("Signed in with Microsoft."))
                     : root.account.calendar ? qsTr("Microsoft ended the sign-in. Mail, sending and calendar are paused until you sign in again.")
                     : qsTr("Microsoft ended the sign-in. Mail and sending are paused until you sign in again.")
                 Button {

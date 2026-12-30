@@ -16,12 +16,16 @@
 use std::future::Future;
 
 use hyperbox_auth::{Grant, OAuth};
-use hyperbox_backends::{GRAPH_HOST, SYNC_DAYS, SyncWindow, microsoft_profile, signed_in_profile};
+use hyperbox_backends::{
+    GRAPH_HOST, SHARED_MAILBOX_OWNER, SYNC_DAYS, SyncWindow, microsoft_profile,
+    shared_mailbox_owner, signed_in_profile,
+};
 use hyperbox_core::contract::Error;
 use hyperbox_core::contract::model::{
     Account, AccountId, CalendarBackend, CredentialRef, GrantId, MailBackend, ProfileId,
     ServiceConfig, SubmitBackend,
 };
+use hyperbox_core::contract::source::MailSource as _;
 
 use super::Service;
 use super::sign_in::{SignInError, lock, refused_log};
@@ -87,7 +91,7 @@ impl Service {
         async move {
             self.keyring()?;
             let (oauth, grant, address) = ticket
-                .guard(self.microsoft_sign_in(None, hint.as_deref(), browser))
+                .guard(self.microsoft_sign_in(None, hint.as_deref(), false, browser))
                 .await?;
             if self.account_with_address(&address).is_some() {
                 return Err(SignInError::AlreadyAdded(address));
@@ -135,16 +139,84 @@ impl Service {
         lock(&self.sign_in.signed_in).take().is_some()
     }
 
+    /// Adds the shared mailbox `address`, opened with the Microsoft sign-in of the person of
+    /// the Account `owner`. Mail only. Nothing stays saved when they cannot open it.
+    pub fn add_shared_mailbox(
+        &self,
+        owner: AccountId,
+        address: String,
+        browser: impl FnOnce(&str) + Send,
+    ) -> impl Future<Output = std::result::Result<Account, SignInError>> + Send {
+        let mut ticket = self.sign_in.begin();
+        async move {
+            let secrets = self.keyring()?;
+            let invalid = |m: &str| SignInError::Failed(Error::Invalid(m.into()));
+            let address = address.trim().to_lowercase();
+            if address.split('@').filter(|part| !part.is_empty()).count() != 2
+                || address.contains(char::is_whitespace)
+                || address.contains('/')
+            {
+                return Err(invalid("Enter the address of the shared mailbox."));
+            }
+            let owner = self
+                .account(owner)
+                .filter(|a| a.profile == ProfileId::Microsoft && shared_mailbox_owner(a).is_none())
+                .ok_or_else(|| invalid("Choose a Microsoft work account."))?;
+            if self.account_with_address(&address).is_some() {
+                return Err(SignInError::AlreadyAdded(address));
+            }
+            let person = Some(owner.address.as_str());
+            let (oauth, grant, _) = ticket
+                .guard(self.microsoft_sign_in(person, person, true, browser))
+                .await?;
+            let _changing = self.account_changes.lock().await;
+            if self.account_with_address(&address).is_some() {
+                return Err(SignInError::AlreadyAdded(address));
+            }
+            ticket.commit()?;
+            let name = address.split('@').next().unwrap_or_default().to_owned();
+            let (_, tone) = self.new_account_look(&address, "Microsoft 365");
+            let mut account = microsoft_account(address, name, tone);
+            account.calendar = None;
+            account.settings[SHARED_MAILBOX_OWNER] = owner.address.clone().into();
+            let account = self.add_signed_in(account, &secrets, oauth, grant).await?;
+            let opened = match self.backends.shared_mailbox(&account) {
+                Ok(mail) => mail.folders().await.map(drop),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = opened {
+                log::warn!(
+                    "account {} cannot open its shared mailbox: {e}",
+                    account.id.0
+                );
+                if self.take_back(account.id, &secrets).await {
+                    self.accounts.send_modify(|map| {
+                        map.remove(&account.id);
+                    });
+                }
+                return Err(SignInError::Failed(Error::Invalid(format!(
+                    "Cannot open that mailbox. Check the address and that you have full access to it. ({e})"
+                ))));
+            }
+            Ok(account)
+        }
+    }
+
     /// Starts a Microsoft sign-in, gives its page to `browser`, and waits for the grant and its
     /// address. The caller's ticket bounds the wait. `hint`: the address the page offers first.
     pub(super) async fn microsoft_sign_in(
         &self,
         expected: Option<&str>,
         hint: Option<&str>,
+        shared: bool,
         browser: impl FnOnce(&str) + Send,
     ) -> std::result::Result<(OAuth, Grant, String), SignInError> {
         let microsoft = self.backends.microsoft()?;
-        let mut sign_in = microsoft.oauth.sign_in().await?;
+        let mut sign_in = if shared {
+            microsoft.oauth.sign_in_for_shared_mailbox().await?
+        } else {
+            microsoft.oauth.sign_in().await?
+        };
         if let Some(address) = hint {
             sign_in = sign_in.hint(address);
         }

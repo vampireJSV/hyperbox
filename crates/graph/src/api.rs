@@ -127,6 +127,8 @@ pub(crate) struct Api {
     route: Option<Url>,
     /// The body limit of a delta page.
     pub(crate) page_limit: usize,
+    /// A shared mailbox: every `me` path is that mailbox's. `None`: the signed-in one.
+    pub(crate) mailbox: Option<String>,
 }
 
 impl Api {
@@ -147,11 +149,21 @@ impl Api {
             slots: Arc::clone(&limit.slots),
             route,
             page_limit: LARGE,
+            mailbox: None,
         })
     }
 
-    /// `path` under the API root, each segment escaped: an id never changes the path.
+    /// `path` under the API root, each segment escaped: an id never changes the path. With a
+    /// shared mailbox, a leading `me` is `users/{address}`.
     pub(crate) fn url(&self, segments: &[&str]) -> Url {
+        let segments = match (&self.mailbox, segments) {
+            (Some(mailbox), ["me", rest @ ..]) => {
+                let mut shared = vec!["users", mailbox.as_str()];
+                shared.extend_from_slice(rest);
+                shared
+            }
+            _ => segments.to_vec(),
+        };
         let mut url = Url::parse(ROOT).expect("the Graph root is a URL");
         url.path_segments_mut()
             .expect("the Graph root is a base")
@@ -404,14 +416,13 @@ pub(crate) fn delta_link(link: &str) -> Option<Url> {
 /// root, as [`graph_link`], and exactly `/v1.0/me/mailFolders/{id}/messages/delta` or
 /// `/v1.0/me/mailFolders('{id}')/messages/delta` (the form Microsoft's samples show), so a
 /// stored cursor or a sent link cannot point the token at another API.
-pub(crate) fn mail_delta_link(link: &str) -> Option<(Url, String)> {
+pub(crate) fn mail_delta_link(link: &str, shared: bool) -> Option<(Url, String)> {
     let url = graph_link(link)?;
     let segments: Vec<&str> = url.path_segments()?.collect();
     let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
-    let (head, tail) = segments.split_at_checked(2)?;
-    let (folder, tail) = tail.split_at_checked(tail.len().checked_sub(2)?)?;
-    let on_delta =
-        is(head[0], "v1.0") && is(head[1], "me") && is(tail[0], "messages") && is(tail[1], "delta");
+    let rest = in_mailbox(&segments, shared)?;
+    let (folder, tail) = rest.split_at_checked(rest.len().checked_sub(2)?)?;
+    let on_delta = is(tail[0], "messages") && is(tail[1], "delta");
     let id = mail_folder_id(folder)?;
     on_delta.then_some((url, id))
 }
@@ -419,15 +430,44 @@ pub(crate) fn mail_delta_link(link: &str) -> Option<(Url, String)> {
 /// A page link of a mail folder's `messages` list and the folder's id: under Graph's root,
 /// as [`graph_link`], and exactly `/v1.0/me/mailFolders/{id}/messages` or
 /// `/v1.0/me/mailFolders('{id}')/messages`.
-pub(crate) fn mail_messages_link(link: &str) -> Option<(Url, String)> {
+pub(crate) fn mail_messages_link(link: &str, shared: bool) -> Option<(Url, String)> {
     let url = graph_link(link)?;
     let segments: Vec<&str> = url.path_segments()?.collect();
-    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
-    let (head, tail) = segments.split_at_checked(2)?;
-    let (folder, tail) = tail.split_at_checked(tail.len().checked_sub(1)?)?;
-    let on_messages = is(head[0], "v1.0") && is(head[1], "me") && is(tail[0], "messages");
+    let rest = in_mailbox(&segments, shared)?;
+    let (folder, tail) = rest.split_at_checked(rest.len().checked_sub(1)?)?;
+    let on_messages = tail[0].eq_ignore_ascii_case("messages");
     let id = mail_folder_id(folder)?;
     on_messages.then_some((url, id))
+}
+
+/// A page link of the list of all messages: `…/me/messages`, or a shared mailbox's.
+pub(crate) fn all_messages_link(link: &str, shared: bool) -> Option<Url> {
+    let url = graph_link(link)?;
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    let all =
+        matches!(in_mailbox(&segments, shared)?, [last] if last.eq_ignore_ascii_case("messages"));
+    all.then_some(url)
+}
+
+/// The path after the mailbox: after `v1.0/me`, or only for a shared mailbox after
+/// `v1.0/users/{id}` or `v1.0/users('{id}')`.
+fn in_mailbox<'a>(segments: &'a [&'a str], shared: bool) -> Option<&'a [&'a str]> {
+    let (version, rest) = segments.split_first()?;
+    if !version.eq_ignore_ascii_case("v1.0") {
+        return None;
+    }
+    let (mailbox, rest) = rest.split_first()?;
+    if !shared {
+        return mailbox.eq_ignore_ascii_case("me").then_some(rest);
+    }
+    if mailbox.eq_ignore_ascii_case("users") {
+        let (id, rest) = rest.split_first()?;
+        return (!id.is_empty()).then_some(rest);
+    }
+    let key = percent_decoded(mailbox)?;
+    let (name, quoted) = key.split_at_checked("users".len())?;
+    let id = quoted.strip_prefix("('")?.strip_suffix("')")?;
+    (name.eq_ignore_ascii_case("users") && !id.is_empty() && !id.contains('/')).then_some(rest)
 }
 
 fn mail_folder_id(folder: &[&str]) -> Option<String> {
@@ -472,6 +512,42 @@ fn percent_decoded(segment: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_mailbox_replaces_me_and_its_links_are_read() {
+        let mut api = Api::new(Arc::new(NoToken), None, &MailboxLimit::new()).unwrap();
+        api.mailbox = Some("info@example.com".into());
+        assert_eq!(
+            api.url(&["me", "mailFolders", "f", "messages"]).as_str(),
+            "https://graph.microsoft.com/v1.0/users/info@example.com/mailFolders/f/messages"
+        );
+        for root in [
+            "users/info@example.com",
+            "users/info%40example.com",
+            "users('info@example.com')",
+            "users('00000000-0000-0000-0000-000000000001')",
+        ] {
+            let link = format!("{ROOT}{root}/mailFolders('f')/messages");
+            assert_eq!(mail_messages_link(&link, true).unwrap().1, "f", "{link}");
+            assert_eq!(
+                mail_delta_link(&format!("{link}/delta"), true).unwrap().1,
+                "f",
+                "{link}"
+            );
+            assert!(all_messages_link(&format!("{ROOT}{root}/messages?$skip=2"), true).is_some());
+        }
+        for bad in [
+            "users",
+            "users('')/messages",
+            "groups/x/messages",
+            "users/a/drive/messages",
+        ] {
+            assert!(
+                all_messages_link(&format!("{ROOT}{bad}"), true).is_none(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_link_under_the_graph_root_is_followed() {
@@ -579,7 +655,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                mail_delta_link(ok).map(|(_, f)| f).as_deref(),
+                mail_delta_link(ok, false).map(|(_, f)| f).as_deref(),
                 Some(folder),
                 "{ok}"
             );
@@ -601,7 +677,7 @@ mod tests {
             "https://graph.microsoft.com/v1.0/me/mailfolders('a')/childFolders/messages/delta",
             "https://graph.microsoft.com/v1.0/users/x/mailfolders('a')/messages/delta",
         ] {
-            assert!(mail_delta_link(bad).is_none(), "{bad}");
+            assert!(mail_delta_link(bad, false).is_none(), "{bad}");
         }
     }
 
@@ -626,7 +702,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                mail_messages_link(ok).map(|(_, f)| f).as_deref(),
+                mail_messages_link(ok, false).map(|(_, f)| f).as_deref(),
                 Some(folder),
                 "{ok}"
             );
@@ -642,7 +718,7 @@ mod tests {
             "https://example.com/v1.0/me/mailFolders/a/messages",
             "http://graph.microsoft.com/v1.0/me/mailFolders/a/messages",
         ] {
-            assert!(mail_messages_link(bad).is_none(), "{bad}");
+            assert!(mail_messages_link(bad, false).is_none(), "{bad}");
         }
     }
 

@@ -64,6 +64,12 @@ impl GraphMail {
         Self::with_api(Api::new(token, Some(origin), limit)?)
     }
 
+    /// The mail of a shared mailbox that the signed-in person has access to, not their own.
+    pub fn with_mailbox(mut self, address: &str) -> Self {
+        self.api.mailbox = Some(address.to_owned());
+        self
+    }
+
     /// A full sync brings only the mail of the last `days` days (at least 1); older mail comes
     /// page by page from [`MailSource::older`] (`sync.rs`).
     pub fn with_window(self, days: u32) -> Self {

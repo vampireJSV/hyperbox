@@ -98,6 +98,11 @@ fn account_info_in(a: &Account, avatar_dir: Option<&std::path::Path>) -> Value {
             _ => "",
         },
         "signIn": sign_in,
+        "sharedOwner": hyperbox_backends::shared_mailbox_owner(a).unwrap_or_default(),
+        // Outlook.com has no shared mailboxes.
+        "canAddShared": sign_in == "microsoft"
+            && hyperbox_backends::shared_mailbox_owner(a).is_none()
+            && hyperbox_backends::microsoft_profile(&a.address).name != "Outlook.com",
         "server": server,
         "jmap": jmap.is_some(),
         "mailHost": hosts.0,

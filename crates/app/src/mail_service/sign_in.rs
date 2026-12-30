@@ -47,6 +47,32 @@ impl qobject::MailService {
         });
     }
 
+    pub(super) fn add_shared_mailbox(&self, owner: f64, address: &QString) {
+        let qt = self.qt_thread();
+        let s = service();
+        let report = move |state: &'static str, text: String| {
+            let _ = qt.queue(move |service| {
+                service.shared_mailbox(QString::from(state), QString::from(text.as_str()))
+            });
+        };
+        let browser = {
+            let report = report.clone();
+            move |url: &str| report("browser", url.into())
+        };
+        let add = s.add_shared_mailbox(AccountId(owner as i64), address.to_string(), browser);
+        s.spawn(async move {
+            match add.await {
+                Ok(account) => report("done", account.address),
+                Err(SignInError::Cancelled | SignInError::Replaced) => {
+                    report("cancelled", String::new())
+                }
+                // Our own words: what is wrong with the address or the mailbox.
+                Err(SignInError::Failed(Error::Invalid(why))) => report("failed", why),
+                Err(e) => report("failed", e.text_for(Issuer::Microsoft)),
+            }
+        });
+    }
+
     pub(super) fn discard_microsoft_sign_in(&self) {
         service().discard_microsoft_sign_in();
     }

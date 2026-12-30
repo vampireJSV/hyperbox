@@ -1538,6 +1538,24 @@ Item {
         signInWaiting: root.signInWaiting && root.signingIn === root.accountId
         signInUrl: root.signInUrl
         onSignInAgain: root.reconnect()
+        onAccountChanged: if (!sharedWaiting) sharedError = ""
+        onAddShared: address => {
+            sharedError = ""
+            sharedWaiting = true
+            MailService.addSharedMailbox(root.account.id, address)
+        }
+        Connections {
+            target: MailService
+            function onSharedMailbox(state, text) {
+                if (state === "browser") {
+                    root.openUrl(text)
+                    return
+                }
+                accountPage.sharedWaiting = false
+                accountPage.sharedError = state === "failed" ? text : ""
+                if (state === "done") accountPage.sharedField.text = ""
+            }
+        }
         onOpenUrl: url => root.openUrl(url)
         onCancelSignIn: root.cancelSignIn()
         onChangePassword: password => {

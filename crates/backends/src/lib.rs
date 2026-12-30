@@ -27,7 +27,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use hyperbox_auth::{MICROSOFT_GRAPH, MICROSOFT_GRAPH_MAIL, Resource, SecretKind, Secrets, Tokens};
+use hyperbox_auth::{
+    MICROSOFT_GRAPH, MICROSOFT_GRAPH_MAIL, MICROSOFT_GRAPH_SHARED, Resource, SecretKind, Secrets,
+    Tokens,
+};
 use hyperbox_caldav::{CalDav, Net, Quirks, SystemNet};
 use hyperbox_core::contract::calendar::CalendarSource;
 use hyperbox_core::contract::model::{
@@ -379,12 +382,20 @@ impl Backends {
         #[cfg(any(test, feature = "fake"))]
         if let Some(origin) = &self.graph_origin {
             return GraphMail::routed(tokens, origin, &limit)
-                .map(|mail| mail.with_consent_page(page))
+                .map(|mail| shared_mail(mail, account).with_consent_page(page))
                 .map_err(graph_failed);
         }
         GraphMail::new(tokens, &limit)
-            .map(|mail| mail.with_consent_page(page))
+            .map(|mail| shared_mail(mail, account).with_consent_page(page))
             .map_err(graph_failed)
+    }
+
+    /// The Graph mail client of a shared mailbox just added, to check the person can open it.
+    pub fn shared_mailbox(&self, account: &Account) -> Result<GraphMail> {
+        let tokens = self
+            .running_tokens(account)
+            .ok_or_else(|| Error::Invalid("This account is not signed in yet.".into()))?;
+        self.graph_mail(account, tokens)
     }
 
     /// The Graph mail client of a Microsoft Account still on IMAP, for its move to Graph
@@ -627,11 +638,33 @@ pub fn moves_to_graph(account: &Account) -> bool {
 /// Graph. A grant of an Account on IMAP can be from before that scope, and Microsoft refuses a
 /// refresh that asks for a scope the person did not allow.
 fn graph_resource(account: &Account) -> &'static Resource {
+    if shared_mailbox_owner(account).is_some() {
+        return &MICROSOFT_GRAPH_SHARED;
+    }
     match account.mail.backend {
         MailBackend::Graph => &MICROSOFT_GRAPH_MAIL,
         MailBackend::Imap(_) | MailBackend::GmailRest | MailBackend::Jmap { .. } => {
             &MICROSOFT_GRAPH
         }
+    }
+}
+
+/// The key in [`Account::settings`] of a shared mailbox: the address of the person who signs
+/// in to open it. The Account's own address is the mailbox.
+pub const SHARED_MAILBOX_OWNER: &str = "shared_mailbox_owner";
+
+/// Who signs in for the shared mailbox of `account`; `None` for a person's own Account.
+pub fn shared_mailbox_owner(account: &Account) -> Option<&str> {
+    account
+        .settings
+        .get(SHARED_MAILBOX_OWNER)
+        .and_then(serde_json::Value::as_str)
+}
+
+fn shared_mail(mail: GraphMail, account: &Account) -> GraphMail {
+    match shared_mailbox_owner(account) {
+        Some(_) => mail.with_mailbox(&account.address),
+        None => mail,
     }
 }
 

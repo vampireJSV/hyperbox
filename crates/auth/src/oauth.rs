@@ -16,6 +16,7 @@ use crate::config::{
 };
 use crate::error;
 use crate::id_token;
+use crate::issuers::MICROSOFT_GRAPH_SHARED;
 use crate::issuers::{ClientKind, IdentityClaim, IssuerId, OAuthProfile, Resource};
 use crate::loopback::{Loopback, Page};
 use crate::pkce;
@@ -169,6 +170,30 @@ impl OAuth {
     /// picks the account and allows every resource of the profile in one consent.
     pub async fn sign_in(&self) -> Result<SignIn> {
         self.sign_in_with_scope(Permission::Mail).await
+    }
+
+    /// As [`OAuth::sign_in`], and also asks to use the shared mailboxes the person has access
+    /// to (Microsoft).
+    pub async fn sign_in_for_shared_mailbox(&self) -> Result<SignIn> {
+        let mut sign_in = self.sign_in_with_scope(Permission::Mail).await?;
+        let pairs: Vec<(String, String)> = sign_in
+            .url
+            .query_pairs()
+            .map(|(k, v)| {
+                let mut v = v.into_owned();
+                if k == "scope" {
+                    for scope in MICROSOFT_GRAPH_SHARED.scopes {
+                        if !v.split(' ').any(|s| s == *scope) {
+                            v.push(' ');
+                            v.push_str(scope);
+                        }
+                    }
+                }
+                (k.into_owned(), v)
+            })
+            .collect();
+        sign_in.url.query_pairs_mut().clear().extend_pairs(pairs);
+        Ok(sign_in)
     }
 
     /// Existing REST accounts keep their original mail permission on reconnect.

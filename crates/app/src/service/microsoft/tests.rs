@@ -740,3 +740,101 @@ fn sign_in_again_clears_a_submit_block_and_sends_the_queued_message_once() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(sends(), 2, "sent once");
 }
+
+/// A token endpoint that signs `ADDRESS` in and refreshes, and a Graph whose shared mailbox
+/// answers `status`.
+async fn shared_fake(server: &MockServer, graph: &MockServer, status: u16) {
+    code_exchange(server, ADDRESS, "ms-shared").await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ok(json!({
+            "access_token": "access-graph",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+            "id": "inbox-id",
+            "value": [{ "id": "inbox-id", "displayName": "Inbox", "childFolderCount": 0 }],
+        })))
+        .mount(graph)
+        .await;
+}
+
+fn shared_test(name: &str, status: u16) -> (Test, MockServer, AccountId) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let graph = runtime.block_on(MockServer::start());
+    // The fake Graph lives as long as the test's own runtime does.
+    std::mem::forget(runtime);
+    let origin = graph.uri();
+    let mut owner = AccountId(0);
+    let test = Test::start_on(
+        name,
+        LONG,
+        |backends| backends.with_graph_origin(&origin),
+        |rt, server, dir, secrets| {
+            owner = save(rt, dir, secrets, saved(ADDRESS), Some("ms-owner"));
+            rt.block_on(shared_fake(server, &graph, status));
+        },
+    );
+    (test, graph, owner)
+}
+
+#[test]
+fn a_shared_mailbox_is_added_with_the_sign_in_of_its_person() {
+    let (test, graph, owner) = shared_test("ms-shared", 200);
+    let s = &test.service;
+    let (open, opened) = opener();
+    let (added, _) = test.block_on(async {
+        tokio::join!(
+            s.add_shared_mailbox(owner, " Info@Work.Example.com ".into(), open),
+            browser(opened, "code=fake")
+        )
+    });
+    let account = added.unwrap();
+    assert_eq!(account.address, "info@work.example.com");
+    assert_eq!(account.calendar, None);
+    assert_eq!(
+        hyperbox_backends::shared_mailbox_owner(&account),
+        Some(ADDRESS)
+    );
+    assert_eq!(test.refresh_token(account.id).as_deref(), Some("ms-shared"));
+    let asked = test.block_on(graph.received_requests()).unwrap();
+    assert!(
+        asked.iter().any(|r| r
+            .url
+            .path()
+            .starts_with("/v1.0/users/info@work.example.com/mailFolders")),
+        "{asked:?}"
+    );
+    assert!(test.microsoft_requests().iter().any(|r| {
+        r.get("scope")
+            .is_some_and(|s| s.contains("Mail.ReadWrite.Shared"))
+    }));
+}
+
+#[test]
+fn a_shared_mailbox_the_person_cannot_open_saves_nothing() {
+    let (test, _graph, owner) = shared_test("ms-shared-no", 403);
+    let s = &test.service;
+    let (open, opened) = opener();
+    let (added, _) = test.block_on(async {
+        tokio::join!(
+            s.add_shared_mailbox(owner, "info@work.example.com".into(), open),
+            browser(opened, "code=fake")
+        )
+    });
+    let error = added.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            crate::service::SignInError::Failed(hyperbox_core::contract::Error::Invalid(why))
+                if why.contains("full access")
+        ),
+        "{error:?}"
+    );
+    assert!(s.account_with_address("info@work.example.com").is_none());
+}

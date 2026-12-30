@@ -415,7 +415,8 @@ impl Service {
                 })?;
             // The sign-in checks the address, so the browser page can say when it is another
             // account.
-            let expected = Some(account.address.as_str());
+            let owner = hyperbox_backends::shared_mailbox_owner(&account).map(str::to_owned);
+            let expected = Some(owner.as_deref().unwrap_or(&account.address));
             let mut client = None;
             let (oauth, grant, _) = match issuer {
                 Issuer::Google => {
@@ -426,7 +427,7 @@ impl Service {
                 }
                 Issuer::Microsoft => {
                     ticket
-                        .guard(self.microsoft_sign_in(expected, None, browser))
+                        .guard(self.microsoft_sign_in(expected, None, owner.is_some(), browser))
                         .await?
                 }
                 // Fastmail can have dropped this device's client, so a new one signs in.

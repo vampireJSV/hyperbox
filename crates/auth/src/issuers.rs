@@ -22,6 +22,10 @@ pub const MICROSOFT_SEND_SCOPE: &str = "https://graph.microsoft.com/Mail.Send";
 /// Read and change mail through Microsoft Graph (an account whose mail is on Graph).
 pub const MICROSOFT_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite";
 
+/// Read, change and send the mail of a shared mailbox the person has access to.
+pub const MICROSOFT_SHARED_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite.Shared";
+pub const MICROSOFT_SHARED_SEND_SCOPE: &str = "https://graph.microsoft.com/Mail.Send.Shared";
+
 /// A service that an access token is for. Microsoft gives one access token per resource, each
 /// with its own expiry; Google's one access token covers every scope of the grant.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +62,18 @@ pub static MICROSOFT_GRAPH_MAIL: Resource = Resource {
         MICROSOFT_CALENDAR_SCOPE,
         MICROSOFT_SEND_SCOPE,
         MICROSOFT_MAIL_SCOPE,
+    ],
+};
+
+/// A shared mailbox on Graph. Only the sign-in of a shared mailbox asks for these scopes: a
+/// personal account and a tenant without them keep signing in as before.
+pub static MICROSOFT_GRAPH_SHARED: Resource = Resource {
+    audience: "https://graph.microsoft.com",
+    scopes: &[
+        MICROSOFT_MAIL_SCOPE,
+        MICROSOFT_SEND_SCOPE,
+        MICROSOFT_SHARED_MAIL_SCOPE,
+        MICROSOFT_SHARED_SEND_SCOPE,
     ],
 };
 
@@ -190,7 +206,12 @@ pub static MICROSOFT: OAuthProfile = OAuthProfile {
     identity_scopes: &["openid", "email", "offline_access"],
     authorize_params: &[],
     prompt: "select_account",
-    resources: &[&MICROSOFT_MAIL, &MICROSOFT_GRAPH, &MICROSOFT_GRAPH_MAIL],
+    resources: &[
+        &MICROSOFT_MAIL,
+        &MICROSOFT_GRAPH,
+        &MICROSOFT_GRAPH_MAIL,
+        &MICROSOFT_GRAPH_SHARED,
+    ],
     token_per_resource: true,
     resource_indicators: false,
     admin_consent: Some("https://login.microsoftonline.com/organizations/adminconsent"),
@@ -248,7 +269,11 @@ impl OAuthProfile {
     /// The `scope` of a sign-in: the identity scopes, then each resource's scopes once.
     pub(crate) fn sign_in_scope(&self) -> String {
         let mut scopes: Vec<&str> = self.identity_scopes.to_vec();
-        for scope in self.resources.iter().flat_map(|r| r.scopes) {
+        let usual = self
+            .resources
+            .iter()
+            .filter(|r| ***r != MICROSOFT_GRAPH_SHARED);
+        for scope in usual.flat_map(|r| r.scopes) {
             if !scopes.contains(scope) {
                 scopes.push(scope);
             }
@@ -260,6 +285,12 @@ impl OAuthProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_shared_mailbox_asks_for_the_shared_scopes() {
+        assert!(!MICROSOFT.sign_in_scope().contains(".Shared"));
+        assert_eq!(MICROSOFT.resource_index(&MICROSOFT_GRAPH_SHARED), Some(3));
+    }
 
     #[test]
     fn every_constant_url_parses() {
